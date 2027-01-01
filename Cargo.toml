@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bench"]
+members = ["crates/bench", "crates/cells", "experiments"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,4 +16,4 @@ unsafe_code = "forbid"
 debug = "line-tables-only"
 
 [profile.test]
-opt-level = 2
+opt-level = 3

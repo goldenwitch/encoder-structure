@@ -17,6 +17,7 @@ struct Node {
     mixed: f64,
 }
 
+#[derive(Clone)]
 pub struct ContextTree {
     depth: u32,
     nodes: Vec<Node>,

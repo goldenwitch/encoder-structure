@@ -34,6 +34,28 @@ Every experiment is read with the same meters (`meters.rs`):
 
 Speaking changes nothing in a cell, so a round can be tried before it counts. Learning is a separate step, and it takes in everything the cell heard.
 
+## A graph of cells
+
+Cells stand in columns, and every connection points to the right. The first column hears the signal, and the output stands after the last. Every cell in a graph follows one rule with three limits, written out/in/reach:
+
+| Limit | What it says | Tightest |
+|---|---|---|
+| out | How many connections may leave a cell | 1: paths join and never split |
+| in | How many may arrive at a cell | 1: paths split and never join |
+| reach | How many columns a connection may cross | 1: only the next column |
+
+So `1/1/1` is a row of separate stacks, and `1/any/any` gives each cell a single connection, picked from every cell to its right. Turning one limit at a time gives a grid of graphs whose neighbours differ in one rule (`graph.rs`).
+
+A graph runs in rounds (`network.rs`):
+
+- **One route is on.** A route is one head and the cells its bits pass on the way to the output. Several routes are tried on the round, and the one whose bits survive best is on.
+- **Only that route learns**, each cell from everything it heard.
+- **A cell hears one connection at a time.** Several may arrive at it, and in any round one of them is on. Nothing is ever added together.
+- **Connections are selected.** A graph starts with every connection its reach allows. Every 100 rounds each cell may hold half as many, until the shape's limits are met. The connections that carried the most surviving rounds are kept.
+- **Cells stay closed.** Trying, choosing and narrowing happen outside them. A cell gets the bits that arrive and nothing else.
+
+Every column has one noisy gap in front of it. A connection that skips a column still crosses its gap, so every route crosses the same noise.
+
 ## Experiments
 
 `experiments/LOG.md` records each one: what was asked, what was expected, and what came out. The results, stream by stream, are in `experiments/results`.
@@ -59,6 +81,7 @@ The tests also meet figures saved from an earlier C implementation: the same see
 - D. J. C. MacKay and L. C. Bauman Peto, "A hierarchical Dirichlet language model", 1995: a finer table that leans on a coarser one.
 - M. Herbster and M. K. Warmuth, "Tracking the best expert", 1998: sharing a little weight so that a late starter can catch up.
 - J. Hagenauer and P. Hoeher, "A Viterbi algorithm with soft-decision outputs and its applications", 1989: marking the bits on which a near tie disagrees.
+- Z. Karnin, T. Koren and O. Somekh, "Almost optimal exploration in multi-armed bandits", 2013: successive halving, used to narrow a graph.
 - S. Wolfram's elementary cellular automata.
 - Mulberry32 by Tommy Ettinger (public domain), and SplitMix64 by G. L. Steele, D. Lea and C. H. Flood.
 

@@ -12,11 +12,16 @@
 //! own, as in MacKay and Peto, "A hierarchical Dirichlet language model" (1995).
 
 use bench::{Bit, meters::cost};
+use std::sync::Arc;
 
 /// How far back a cell can look.
 pub const WINDOW: usize = 24;
 /// Most places one idea reads.
 pub const PLACES: usize = 3;
+/// How many sets of up to three places there are in the window.
+const IDEAS: usize = 1 + 24 + 276 + 2024;
+/// Ideas that nobody holds any more are looked for once in this many bits.
+const SWEEP: usize = 240;
 /// A beat grows its multiples up to this many times its own length.
 const MULTIPLES: usize = 12;
 /// No beat is longer than this.
@@ -30,7 +35,7 @@ const BORROWED: f32 = 4.0;
 const SHARED: f64 = 1.0 / 1024.0;
 
 /// Up to three places back, counted from 1. An unused place reads as 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Places([u8; PLACES]);
 
 impl Places {
@@ -69,15 +74,13 @@ impl Places {
                 by_size[3].extend((b + 1..=w).map(|c| [a, b, c]));
             }
         }
-        let mut all: Vec<_> = by_size
+        by_size
             .iter()
             .flat_map(|sets| {
                 let weight = 1.0 / (by_size.len() * sets.len()) as f32;
                 sets.iter().map(move |&s| (Self(s), weight))
             })
-            .collect();
-        all.sort_by_key(|&(places, _)| places);
-        all
+            .collect()
     }
 }
 
@@ -88,8 +91,8 @@ type Table = [[u8; 2]; 1 << PLACES];
 /// What is believed at one count of one beat.
 #[derive(Clone, Debug, Default)]
 struct Phase {
-    /// Sorted, so that a longer beat can walk along with the beat it grew from.
-    places: Vec<Places>,
+    /// Positions in the list of every set of places.
+    idea: Vec<u16>,
     weight: Vec<f32>,
     table: Vec<Table>,
 }
@@ -98,9 +101,9 @@ impl Phase {
     /// The same ideas with the same weight behind them, and empty tables.
     fn grow(&self) -> Self {
         Self {
-            places: self.places.clone(),
+            idea: self.idea.clone(),
             weight: self.weight.clone(),
-            table: vec![Table::default(); self.places.len()],
+            table: vec![Table::default(); self.idea.len()],
         }
     }
 
@@ -146,6 +149,10 @@ pub struct Answers {
 
 #[derive(Clone, Debug)]
 pub struct Habits {
+    /// Every set of places an idea can read.
+    places: Arc<[Places]>,
+    /// Ideas that some beat still holds, brought up to date now and then.
+    held: Vec<u16>,
     beats: Vec<Beat>,
     /// An idea is dropped once it is this many bits behind the leader.
     patience: f64,
@@ -160,13 +167,14 @@ impl Habits {
             "patience runs from 1 to 100 bits"
         );
         let (places, weight): (Vec<_>, Vec<_>) = Places::all().into_iter().unzip();
-        let table = vec![Table::default(); places.len()];
         let every_idea = Phase {
-            places,
+            idea: (0..places.len() as u16).collect(),
             weight,
-            table,
+            table: vec![Table::default(); places.len()],
         };
         let mut habits = Self {
+            held: (0..places.len() as u16).collect(),
+            places: places.into(),
             beats: vec![Beat {
                 length: 1,
                 grew_from: None,
@@ -187,29 +195,56 @@ impl Habits {
     /// that all ideas together gave it beforehand.
     pub fn hear(&mut self, past: u32, bit: Bit) -> f64 {
         let floor = (-self.patience).exp2() as f32;
-        let mut together = 0.0;
-        // Longer beats stand after the beat they grew from. Going backwards lets each one lean on
-        // its parent's table as it was before this bit.
+        if self.heard.is_multiple_of(SWEEP) {
+            self.sweep();
+        }
+        let mut pattern = [0; IDEAS];
+        for &idea in &self.held {
+            pattern[usize::from(idea)] = self.places[usize::from(idea)].pattern(past) as u8;
+        }
         let mut chances = vec![0.0; self.beats.len()];
-        for b in (0..self.beats.len()).rev() {
-            if self.beats[b].weight == 0.0 {
-                continue;
+        let mut together = 0.0;
+        // What each beat's tables say before this bit, for the longer beats that lean on it. An idea
+        // the shorter beat has dropped says nothing either way.
+        let mut lent: Vec<Option<Box<[f32; IDEAS]>>> = vec![None; self.beats.len()];
+        for beat in &self.beats {
+            if let (true, Some(p)) = (beat.weight > 0.0, beat.grew_from) {
+                lent[p].get_or_insert_with(|| {
+                    let parent = &self.beats[p];
+                    let phase = &parent.phases[self.heard % parent.length];
+                    let mut says = Box::new([0.5; IDEAS]);
+                    for (&idea, table) in phase.idea.iter().zip(&phase.table) {
+                        let idea = usize::from(idea);
+                        says[idea] = alone(&table[usize::from(pattern[idea])]);
+                    }
+                    says
+                });
             }
-            let (earlier, rest) = self.beats.split_at_mut(b);
-            let beat = &mut rest[0];
-            let parent = beat.grew_from.map(|p| {
-                let p = &earlier[p];
-                &p.phases[self.heard % p.length]
-            });
-            let phase = &mut beat.phases[self.heard % beat.length];
-            self.touched += phase.places.len() as u64;
-            chances[b] = learn(phase, parent, past, bit, floor);
-            together += beat.weight * chances[b];
+        }
+        for (beat, chance) in self.beats.iter_mut().zip(&mut chances) {
+            if beat.weight > 0.0 {
+                let borrowed = beat.grew_from.and_then(|p| lent[p].as_deref());
+                let phase = &mut beat.phases[self.heard % beat.length];
+                self.touched += phase.idea.len() as u64;
+                *chance = learn(phase, borrowed, &pattern, bit, floor);
+                together += beat.weight * *chance;
+            }
         }
         self.heard += 1;
         self.reweigh(&chances, together);
         self.grow_from_leader();
         cost(together, 1)
+    }
+
+    /// Finds which ideas are still held anywhere, so that the others can be passed over.
+    fn sweep(&mut self) {
+        let mut held = [false; IDEAS];
+        for phase in self.beats.iter().flat_map(|b| &b.phases) {
+            for &idea in &phase.idea {
+                held[usize::from(idea)] = true;
+            }
+        }
+        self.held.retain(|&idea| held[usize::from(idea)]);
     }
 
     fn reweigh(&mut self, chances: &[f64], together: f64) {
@@ -318,10 +353,10 @@ impl Habits {
                     &p.phases[f % p.length]
                 });
                 let answer = |i: usize| Answer {
-                    places: phase.places[i],
+                    places: self.places[usize::from(phase.idea[i])],
                     chance: std::array::from_fn(|x| {
                         let borrowed = parent.and_then(|p| {
-                            let j = p.places.binary_search(&phase.places[i]).ok()?;
+                            let j = p.idea.binary_search(&phase.idea[i]).ok()?;
                             Some(alone(&p.table[j][x]))
                         });
                         forecast(&phase.table[i][x], parent.map(|_| borrowed.unwrap_or(0.5)))
@@ -358,57 +393,90 @@ fn forecast(counts: &[u8; 2], borrowed: Option<f32>) -> f32 {
     )
 }
 
+/// One divided by a number of counts plus `EXTRA`, for every number of counts a table can hold.
+const fn shares<const EXTRA: usize>() -> [f32; 512] {
+    let mut shares = [0.0; 512];
+    let mut n = 0;
+    while n < 512 {
+        shares[n] = 1.0 / (n + EXTRA) as f32;
+        n += 1;
+    }
+    shares
+}
+static ALONE: [f32; 512] = shares::<1>();
+static LEANING: [f32; 512] = shares::<{ BORROWED as usize }>();
+
 /// Every idea at one count forecasts the bit, is weighed by how it did, and counts it. Returns the
 /// chance they gave the bit together.
-fn learn(phase: &mut Phase, parent: Option<&Phase>, past: u32, bit: Bit, floor: f32) -> f64 {
-    let odds = |one: f32| if bit == 1 { one } else { 1.0 - one };
-    let counted = |counts: &mut [u8; 2]| {
-        if counts[bit as usize] == u8::MAX {
-            *counts = counts.map(|c| c / 2);
-        }
-        counts[bit as usize] += 1;
-    };
-    let mut total = 0.0_f32;
-    let mut heaviest = 0.0_f32;
-    let mut walk = 0;
-    let ideas = phase
-        .places
+fn learn(
+    phase: &mut Phase,
+    borrowed: Option<&[f32; IDEAS]>,
+    pattern: &[u8; IDEAS],
+    bit: Bit,
+    floor: f32,
+) -> f64 {
+    match borrowed {
+        Some(borrowed) => weigh(phase, pattern, bit, floor, |idea, same, all| {
+            let lent = if bit == 1 {
+                borrowed[idea]
+            } else {
+                1.0 - borrowed[idea]
+            };
+            (f32::from(same) + BORROWED * lent) * LEANING[all]
+        }),
+        None => weigh(phase, pattern, bit, floor, |_, same, all| {
+            (f32::from(same) + 0.5) * ALONE[all]
+        }),
+    }
+}
+
+/// `chance` gives the chance of the bit that came, from an idea, how often the same bit came after
+/// this pattern before, and how often any bit did.
+fn weigh(
+    phase: &mut Phase,
+    pattern: &[u8; IDEAS],
+    bit: Bit,
+    floor: f32,
+    chance: impl Fn(usize, u8, usize) -> f32,
+) -> f64 {
+    let bit = usize::from(bit & 1);
+    let (mut total, mut heaviest, mut lightest) = (0.0_f32, 0.0_f32, f32::INFINITY);
+    for ((&idea, weight), table) in phase
+        .idea
         .iter()
         .zip(&mut phase.weight)
-        .zip(&mut phase.table);
-    for ((&places, weight), table) in ideas {
-        let x = places.pattern(past);
-        let borrowed = parent.map(|p| {
-            while p.places.get(walk).is_some_and(|&q| q < places) {
-                walk += 1;
-            }
-            if p.places.get(walk) == Some(&places) {
-                alone(&p.table[walk][x])
-            } else {
-                0.5
-            }
-        });
-        let counts = &mut table[x];
-        *weight *= odds(forecast(counts, borrowed));
+        .zip(&mut phase.table)
+    {
+        let idea = usize::from(idea);
+        let counts = &mut table[usize::from(pattern[idea] & 7)];
+        let all = usize::from(counts[0]) + usize::from(counts[1]);
+        *weight *= chance(idea, counts[bit], all);
         total += *weight;
         heaviest = heaviest.max(*weight);
-        counted(counts);
+        lightest = lightest.min(*weight);
+        if counts[bit] == u8::MAX {
+            *counts = counts.map(|c| c / 2);
+        }
+        counts[bit] += 1;
     }
     let least = floor * heaviest;
-    if phase.weight.iter().any(|&w| w < least) {
-        let keep: Vec<bool> = phase.weight.iter().map(|&w| w >= least).collect();
-        let mut kept = keep.iter();
-        phase
-            .places
-            .retain(|_| *kept.next().expect("one for each idea"));
-        let mut kept = keep.iter();
-        phase
-            .table
-            .retain(|_| *kept.next().expect("one for each idea"));
-        phase.weight.retain(|&w| w >= least);
+    if lightest < least {
+        let mut kept = 0;
+        for i in 0..phase.weight.len() {
+            if phase.weight[i] >= least {
+                phase.idea[kept] = phase.idea[i];
+                phase.table[kept] = phase.table[i];
+                phase.weight[kept] = phase.weight[i];
+                kept += 1;
+            }
+        }
+        phase.idea.truncate(kept);
+        phase.table.truncate(kept);
+        phase.weight.truncate(kept);
     }
+    let scale = 1.0 / total;
     for weight in &mut phase.weight {
-        *weight /= total;
+        *weight *= scale;
     }
     f64::from(total)
 }

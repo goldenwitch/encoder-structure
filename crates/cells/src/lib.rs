@@ -4,5 +4,7 @@
 //! noise, given those habits. [`cell`] puts the two together into one closed encoder.
 
 pub mod cell;
+pub mod graph;
 pub mod habits;
 pub mod listening;
+pub mod network;

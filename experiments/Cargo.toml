@@ -1,0 +1,15 @@
+[package]
+name = "experiments"
+description = "Every experiment, one command each"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bench = { path = "../crates/bench" }
+cells = { path = "../crates/cells" }
+
+[lints]
+workspace = true
